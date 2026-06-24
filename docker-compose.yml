@@ -1,0 +1,114 @@
+#  DataMart ETL — Airflow 3.2 + PostgreSQL
+#  Uso: docker compose up -d
+#  Prerequisito: copiar .env.example a .env y ajustar valores
+x-airflow-common: &airflow-common
+  build: .
+  image: datamart-airflow:3.2.0
+  env_file: .env
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres-airflow/${AIRFLOW_DB_NAME}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY}
+    #AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW__API__SECRET_KEY}
+    AIRFLOW__API__EXECUTION_API_SERVER_URL: http://airflow-webserver:8080/execution/
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "10"
+    # Crear usuario admin automáticamente
+    _AIRFLOW_WWW_USER_CREATE: "true"
+    _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER}
+    _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+    _AIRFLOW_WWW_USER_FIRSTNAME: "Admin"
+    _AIRFLOW_WWW_USER_LASTNAME: "DataMart"
+    _AIRFLOW_WWW_USER_EMAIL: "admin@datamart.co"
+    _AIRFLOW_WWW_USER_ROLE: "Admin"
+    # Conexión al repositorio analítico (disponible en el DAG via Variable)
+    AIRFLOW_CONN_DATAMART_POSTGRES: postgresql+psycopg2://${DM_DB_USER}:${DM_DB_PASSWORD}@${DM_DB_HOST}:${DM_DB_PORT}/${DM_DB_NAME}
+    # Variables operativas del pipeline
+    AIRFLOW_VAR_DM_BATCH_SIZE: "5000"
+    AIRFLOW_VAR_DM_RAW_PATH: "/opt/airflow/data/raw"
+    AIRFLOW_VAR_DM_SOURCE1_FILE: "data.csv"
+    AIRFLOW_VAR_DM_SOURCE2_FILE: "online_retail_II.xlsx"
+    AIRFLOW_VAR_DM_REJECT_THRESHOLD: "0.30"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./data:/opt/airflow/data
+    - ./config:/opt/airflow/config
+  user: "50000:0"
+  depends_on:
+    postgres-airflow:
+      condition: service_healthy
+  networks:
+    - datamart-net
+
+services:
+
+  # ── Metadata DB de Airflow 
+  postgres-airflow:
+    image: postgres:15
+    container_name: postgres-airflow
+    environment:
+      POSTGRES_USER: ${AIRFLOW_DB_USER}
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      POSTGRES_DB: ${AIRFLOW_DB_NAME}
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${AIRFLOW_DB_USER}"]
+      interval: 10s
+      retries: 5
+      start_period: 10s
+    networks:
+      - datamart-net
+
+  # ── Init Airflow ────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        echo "Airflow DB lista"
+    restart: "no"
+
+  # ── DAG Processor ───────────────────────────────────────────
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: airflow-dag-processor
+    command: dag-processor
+    restart: always
+
+  # ── Scheduler ───────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    command: scheduler
+    restart: always
+
+  # ── API Server (Webserver en Airflow 3.2) ───────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    command: api-server
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/version"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: always
+
+volumes:
+  postgres_airflow_data:
+  postgres_datamart_data:
+
+networks:
+  datamart-net:
+    driver: bridge
